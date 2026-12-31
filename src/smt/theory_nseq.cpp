@@ -329,10 +329,40 @@ namespace smt {
     // Internalization
     // -----------------------------------------------------------------------
 
+    // Register the regexes in r that are not built by a regex constructor,
+    // such as select(a, i). The theory that defines such a term constrains it
+    // only if it has an enode; without one the search takes it for a free regex.
+    // Regex constants have no definition besides the equalities they occur in.
+    void theory_nseq::internalize_regex(expr* r) {
+        auto is_constructor = [&](expr* e) {
+            if (m.is_ite(e))
+                return true;
+            if (to_app(e)->get_family_id() != get_family_id())
+                return false;
+            decl_kind k = to_app(e)->get_decl_kind();
+            return k == OP_SEQ_TO_RE || (OP_RE_PLUS <= k && k <= OP_RE_DERIVATIVE);
+        };
+        expr_mark visited;
+        ptr_buffer<expr> todo;
+        todo.push_back(r);
+        while (!todo.empty()) {
+            expr* e = todo.back();
+            todo.pop_back();
+            if (visited.is_marked(e) || !m_seq.is_re(e) || m_seq.re.is_ground(e) || is_uninterp_const(e))
+                continue;
+            visited.mark(e);
+            if (is_constructor(e))
+                todo.append(to_app(e)->get_num_args(), to_app(e)->get_args());
+            else
+                mk_var(ensure_enode(e));
+        }
+    }
+
     bool theory_nseq::internalize_atom(app* atom, bool /*gate_ctx*/) {
         if (m_seq.str.is_in_re(atom)) {
             expr* str_arg = atom->get_arg(0);
             mk_var(ensure_enode(str_arg));
+            internalize_regex(atom->get_arg(1));
             if (!ctx.b_internalized(atom)) {
                 bool_var bv = ctx.mk_bool_var(atom);
                 ctx.set_var_theory(bv, get_id());

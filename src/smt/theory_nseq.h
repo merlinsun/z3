@@ -186,6 +186,7 @@ namespace smt {
 
         // required virtual methods
         bool internalize_atom(app* atom, bool gate_ctx) override;
+        void internalize_regex(expr* r);
         bool internalize_term(app* term) override;
         void apply_sort_cnstr(enode* n, sort* s) override;
         theory_var mk_var(enode* n) override;

@@ -3892,6 +3892,38 @@ static void check_issue_12040_non_ground_regex() {
         "(assert (>= 0 (mod 0 (str.len (str.at (str.replace \"a\" c b) 0)))))") == "sat\n");
 }
 
+// A regex can contain terms that another theory defines. theory_nseq did not
+// give them an enode, so the search took them for free regexes: without
+// relevancy, the array theory never saw the select below.
+static void check_regex_foreign_terms() {
+    // The helper reports a wrong sat as an invalid model.
+    auto refuted_or_unknown = [](std::string const& script) {
+        std::string result = run_issue_12040_script(script);
+        return result == "unsat\n" || result == "unknown\n";
+    };
+    for (char const* relevancy : {"0", "2"}) {
+        std::string prefix = std::string("(set-option :smt.relevancy ") + relevancy + ")";
+        // The regex is "b" if j = 1 and "a" otherwise.
+        std::string select =
+            "(declare-const j Int)"
+            "(define-fun r () RegLan (select (store (store ((as const (Array Int RegLan)) (str.to_re \"a\"))"
+            " 0 (str.to_re \"\")) j (str.to_re \"b\")) 1))";
+        ENSURE(refuted_or_unknown(prefix + select + "(assert (str.in_re \"\" r))"));
+        ENSURE(refuted_or_unknown(prefix + select + "(assert (str.in_re \"c\" (re.union r (str.to_re \"d\"))))"));
+        ENSURE(refuted_or_unknown(
+            prefix + "(declare-const n Int)(assert (<= 0 n 0))"
+            "(assert (str.in_re \"b\" (seq.nth (seq.unit (str.to_re \"a\")) n)))"));
+        // s = t = "c", so f(s) and f(t) are the same regex.
+        ENSURE(run_issue_12040_script(
+            prefix + "(declare-fun f (String) RegLan)(declare-const s String)(declare-const t String)"
+            "(assert (str.in_re (str.++ s t) (str.to_re \"cc\")))(assert (= (str.len s) (str.len t)))"
+            "(assert (str.in_re \"\" (f s)))(assert (not (str.in_re \"\" (f t))))") == "unsat\n");
+        // A regex that nothing constrains stays free.
+        ENSURE(run_issue_12040_script(
+            prefix + "(declare-const a (Array Int RegLan))(assert (str.in_re \"\" (select a 1)))") == "sat\n");
+    }
+}
+
 // Issue #12040, part 1: the final check proposes the assumptions of a leaf
 // to the context. The context can have assigned one of them false while the
 // literal was not relevant. The search did not get that literal, returned the
@@ -4649,6 +4681,7 @@ void tst_smt_context()
     check_issue_12040_seq_validate();
     check_issue_12040_nth_patterns();
     check_issue_12040_non_ground_regex();
+    check_regex_foreign_terms();
     check_issue_12040_rejected_leaf();
 
     smt_params params;
