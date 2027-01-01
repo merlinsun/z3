@@ -3910,6 +3910,8 @@ static void check_regex_foreign_terms() {
             " 0 (str.to_re \"\")) j (str.to_re \"b\")) 1))";
         ENSURE(refuted_or_unknown(prefix + select + "(assert (str.in_re \"\" r))"));
         ENSURE(refuted_or_unknown(prefix + select + "(assert (str.in_re \"c\" (re.union r (str.to_re \"d\"))))"));
+        // Here the rewriter keeps the regex constructor around r.
+        ENSURE(refuted_or_unknown(prefix + select + "(assert (str.in_re \"c\" (re.+ r)))"));
         ENSURE(refuted_or_unknown(
             prefix + "(declare-const n Int)(assert (<= 0 n 0))"
             "(assert (str.in_re \"b\" (seq.nth (seq.unit (str.to_re \"a\")) n)))"));
@@ -3918,9 +3920,19 @@ static void check_regex_foreign_terms() {
             prefix + "(declare-fun f (String) RegLan)(declare-const s String)(declare-const t String)"
             "(assert (str.in_re (str.++ s t) (str.to_re \"cc\")))(assert (= (str.len s) (str.len t)))"
             "(assert (str.in_re \"\" (f s)))(assert (not (str.in_re \"\" (f t))))") == "unsat\n");
-        // A regex that nothing constrains stays free.
-        ENSURE(run_issue_12040_script(
-            prefix + "(declare-const a (Array Int RegLan))(assert (str.in_re \"\" (select a 1)))") == "sat\n");
+        // A regex that nothing defines is free. Its value has the words that
+        // the memberships require, and no term that the model interprets.
+        std::string free = "(declare-fun f (Int) RegLan)(declare-const a (Array Int RegLan))(declare-const r RegLan)";
+        for (char const* script : {
+                 "(assert (str.in_re \"\" (f 1)))",
+                 "(assert (str.in_re \"\" (select a 1)))",
+                 "(assert (str.in_re \"a\" r))(assert (not (str.in_re \"\" r)))",
+                 "(assert (str.in_re \"a\" (select a 0)))(assert (not (str.in_re \"a\" (select a 1))))",
+                 "(assert (str.in_re \"ab\" (re.++ (f 1) (select a 2))))"
+                 "(assert (not (str.in_re \"\" (select a 2))))(assert (not (str.in_re \"ab\" (f 1))))",
+                 "(assert (str.in_re \"ab\" (f 1)))(assert (str.in_re \"ba\" (f 1)))"
+                 "(assert (not (str.in_re \"aa\" (re.union (f 1) (f 2)))))" })
+            ENSURE(run_issue_12040_script(prefix + free + script) == "sat\n");
     }
 }
 

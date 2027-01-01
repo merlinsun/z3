@@ -21,6 +21,7 @@ Author:
 #include "smt/smt_context.h"
 #include "smt/smt_justification.h"
 #include "ast/expr_substitution.h"
+#include "ast/rewriter/expr_safe_replace.h"
 #include "ast/bv_decl_plugin.h"
 #include "smt/smt_model_generator.h"
 #include "util/trail.h"
@@ -329,40 +330,89 @@ namespace smt {
     // Internalization
     // -----------------------------------------------------------------------
 
-    // Register the regexes in r that are not built by a regex constructor,
-    // such as select(a, i). The theory that defines such a term constrains it
-    // only if it has an enode; without one the search takes it for a free regex.
-    // Regex constants have no definition besides the equalities they occur in.
-    void theory_nseq::internalize_regex(expr* r) {
-        auto is_constructor = [&](expr* e) {
-            if (m.is_ite(e))
-                return true;
-            if (to_app(e)->get_family_id() != get_family_id())
-                return false;
-            decl_kind k = to_app(e)->get_decl_kind();
-            return k == OP_SEQ_TO_RE || (OP_RE_PLUS <= k && k <= OP_RE_DERIVATIVE);
-        };
+    bool theory_nseq::is_regex_constructor(expr* e) const {
+        if (m.is_ite(e))
+            return true;
+        if (!is_app(e) || to_app(e)->get_family_id() != get_family_id())
+            return false;
+        decl_kind k = to_app(e)->get_decl_kind();
+        return k == OP_SEQ_TO_RE || (OP_RE_PLUS <= k && k <= OP_RE_DERIVATIVE);
+    }
+
+    // The regexes in r that are not built by a regex constructor, such as
+    // constants and select(a, i).
+    void theory_nseq::get_foreign_regexes(expr* r, ptr_vector<expr>& foreign) const {
         expr_mark visited;
         ptr_buffer<expr> todo;
         todo.push_back(r);
         while (!todo.empty()) {
             expr* e = todo.back();
             todo.pop_back();
-            if (visited.is_marked(e) || !m_seq.is_re(e) || m_seq.re.is_ground(e) || is_uninterp_const(e))
+            if (visited.is_marked(e) || !m_seq.is_re(e) || m_seq.re.is_ground(e))
                 continue;
             visited.mark(e);
-            if (is_constructor(e))
+            if (is_regex_constructor(e))
                 todo.append(to_app(e)->get_num_args(), to_app(e)->get_args());
             else
-                mk_var(ensure_enode(e));
+                foreign.push_back(e);
         }
+    }
+
+    // The theory that defines a foreign regex constrains it only if it has an
+    // enode; without one the search takes it for a free regex.
+    void theory_nseq::internalize_foreign_regexes(expr* r) {
+        ptr_vector<expr> foreign;
+        get_foreign_regexes(r, foreign);
+        for (expr* e : foreign)
+            mk_var(ensure_enode(e));
+        m_has_foreign_regexes |= !foreign.empty();
+    }
+
+    // A leaf reduces the membership of a word c1..cn in a foreign regex r to
+    // the assumption "" in D_cn(..D_c1(r)). Give the class of r the words of
+    // the assumptions that hold. Fail if a word is not a value: whether it
+    // differs from the other words of r is then open.
+    bool theory_nseq::get_foreign_regex_values(obj_map<enode, expr*>& values, expr_ref_vector& pinned) {
+        seq::eq_tree::node const* snap = m_tree.sat_snapshot();
+        if (!m_has_foreign_regexes || !snap)
+            return true;
+        expr_mark visited;
+        for (auto const& assumption : m_ambient->assumption_facet(const_cast<seq::eq_tree::node&>(*snap)).assumptions()) {
+            for (expr* t : subterms::ground(assumption.first)) {
+                expr* word = nullptr, *r = nullptr, *elem = nullptr;
+                if (visited.is_marked(t) || !m_seq.str.is_in_re(t, word, r))
+                    continue;
+                visited.mark(t);
+                expr_ref_vector units(m), suffix(m);
+                m_seq.str.get_concat_units(word, suffix);
+                while (m_seq.re.is_derivative(r, elem, r))
+                    units.push_back(m_seq.str.mk_unit(elem));
+                units.reverse();
+                units.append(suffix);
+                if (is_regex_constructor(r))
+                    continue;
+                if (!ctx.e_internalized(r) || !all_of(units, [&](expr* u) { return m_seq.str.is_unit(u, elem) && m.is_value(elem); }))
+                    return false;
+                if (ctx.find_assignment(t) != l_true)
+                    continue;
+                sort* seq_sort = word->get_sort();
+                expr_ref value(m_seq.re.mk_to_re(m_seq.str.mk_concat(units, seq_sort)), m);
+                expr*& v = values.insert_if_not_there(ctx.get_enode(r)->get_root(), nullptr);
+                if (v)
+                    value = m_seq.re.mk_union(v, value);
+                m_th_rewriter(value);
+                pinned.push_back(value);
+                v = value;
+            }
+        }
+        return true;
     }
 
     bool theory_nseq::internalize_atom(app* atom, bool /*gate_ctx*/) {
         if (m_seq.str.is_in_re(atom)) {
             expr* str_arg = atom->get_arg(0);
             mk_var(ensure_enode(str_arg));
-            internalize_regex(atom->get_arg(1));
+            internalize_foreign_regexes(atom->get_arg(1));
             if (!ctx.b_internalized(atom)) {
                 bool_var bv = ctx.mk_bool_var(atom);
                 ctx.set_var_theory(bv, get_id());
@@ -1307,8 +1357,16 @@ namespace smt {
         return true;
     }
 
+    // Whether the leaf determines a model.
+    bool theory_nseq::is_complete_leaf() {
+        obj_map<enode, expr*> values;
+        expr_ref_vector pinned(m);
+        return m_num_unhandled == 0 && m_ambient->ho_facet(*m_root).is_satisfied() &&
+               get_foreign_regex_values(values, pinned);
+    }
+
     final_check_status theory_nseq::accept_leaf() {
-        if (m_num_unhandled || !m_ambient->ho_facet(*m_root).is_satisfied())
+        if (!is_complete_leaf())
             return FC_GIVEUP;
         return propose_leaf_lengths() ? FC_CONTINUE : FC_DONE;
     }
@@ -1333,6 +1391,9 @@ namespace smt {
         for (unsigned v = 0, sz = get_num_vars(); v < sz; ++v) {
             enode* n = get_enode(v)->get_root();
             if (!is_relevant_and_shared(n) || shared.contains(n))
+                continue;
+            // Nothing depends on whether a regex without parents equals another one.
+            if (m_seq.is_re(n->get_expr()) && n->get_num_parents() == 0)
                 continue;
             for (enode* other : shared)
                 if (n->get_expr()->get_sort() == other->get_expr()->get_sort() &&
@@ -1452,20 +1513,53 @@ namespace smt {
             return;
         auto& mf = m_ambient->mem_facet(const_cast<seq::eq_tree::node&>(*snap));
         mf.get_witness_model(m_model_subst, m_model_pin);
+        // Fails only if the final check has given up on the leaf.
+        get_foreign_regex_values(m_regex_values, m_model_pin);
     }
 
     void theory_nseq::finalize_model(model_generator&) {
         m_factory = nullptr; // owned by the model's plugin_manager; do not delete here
         m_model_subst.reset();
+        m_regex_values.reset();
         m_model_pin.reset();
         m_next_fresh_len_marker = 0;
+    }
+
+    // The value must not contain a foreign regex: the interpretation of the
+    // function or array that it is an entry of would refer to itself.
+    expr* theory_nseq::mk_regex_value(enode* n) {
+        for (enode* s : *n)
+            if (m_seq.re.is_ground(s->get_expr()))
+                return s->get_expr();
+        auto foreign_value = [&](expr* e) -> expr* {
+            expr* v = nullptr;
+            if (ctx.e_internalized(e)) {
+                enode* r = ctx.get_enode(e)->get_root();
+                for (enode* s : *r)
+                    if (m_seq.re.is_ground(s->get_expr()))
+                        return s->get_expr();
+                if (m_regex_values.find(r, v))
+                    return v;
+            }
+            return m_seq.re.mk_empty(e->get_sort());
+        };
+        expr* e = n->get_expr();
+        ptr_vector<expr> foreign;
+        get_foreign_regexes(e, foreign);
+        expr_safe_replace replace(m);
+        for (expr* f : foreign)
+            replace.insert(f, foreign_value(f));
+        expr_ref value(e, m);
+        replace(value);
+        m_model_pin.push_back(value);
+        return value;
     }
 
     model_value_proc* theory_nseq::mk_value(enode* n, model_generator&) {
         // The e-graph root can be an ITE with no entry in the facet's substitutions.
         expr* e = get_expr(n->get_th_var(get_id()));
         if (m_seq.is_re(e))
-            return alloc(expr_wrapper_proc, to_app(e));
+            return alloc(expr_wrapper_proc, to_app(mk_regex_value(n)));
         SASSERT (m_seq.is_seq(e));
         seq::eq_tree::node const* snap = m_tree.sat_snapshot();
         expr_ref_vector resolved(m);
@@ -1741,7 +1835,7 @@ namespace smt {
             else if (accept_kept_leaf()) {
                 if (!check_stoi_coherence() || branch_stoi_digit())
                     return FC_CONTINUE;
-                return m_num_unhandled || !hf.is_satisfied() ? FC_GIVEUP : FC_DONE;
+                return is_complete_leaf() ? FC_DONE : FC_GIVEUP;
             }
         }
         seq::eq_tree::dep_tracker letter_dep = nullptr;

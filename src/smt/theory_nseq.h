@@ -120,7 +120,10 @@ namespace smt {
         seq::ncontains_equal_split*      m_ncontains_equal = nullptr;
         seq_factory*                     m_factory = nullptr; // owned by the model's plugin_manager once registered
         obj_map<expr, expr*>             m_model_subst;
-        // Keeps witness terms referenced by m_model_subst alive.
+        // Values of the classes of regexes that other theories define.
+        obj_map<enode, expr*>            m_regex_values;
+        bool                             m_has_foreign_regexes = false;
+        // Keeps the terms in m_model_subst and m_regex_values alive.
         expr_ref_vector                  m_model_pin;
 
         // Counter for distinct marker characters used in fresh model values.
@@ -186,7 +189,6 @@ namespace smt {
 
         // required virtual methods
         bool internalize_atom(app* atom, bool gate_ctx) override;
-        void internalize_regex(expr* r);
         bool internalize_term(app* term) override;
         void apply_sort_cnstr(enode* n, sort* s) override;
         theory_var mk_var(enode* n) override;
@@ -245,7 +247,13 @@ namespace smt {
         // false. Give its negation to the root if it is a single literal
         // for the backend.
         void add_rejected_assumption(literal lit);
+        bool is_complete_leaf();
         final_check_status accept_leaf();
+        bool is_regex_constructor(expr* e) const;
+        void get_foreign_regexes(expr* r, ptr_vector<expr>& foreign) const;
+        void internalize_foreign_regexes(expr* r);
+        bool get_foreign_regex_values(obj_map<enode, expr*>& values, expr_ref_vector& pinned);
+        expr* mk_regex_value(enode* n);
         void get_open_terms(expr_ref_vector& lengths, ptr_vector<enode>& classes);
         bool is_defined_length(expr* len) const;
         bool propose_leaf_lengths();
